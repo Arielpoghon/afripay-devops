@@ -227,7 +227,7 @@ export let options = {
 
 **I would fix deployments and rollbacks first.**
 
-Here is my reasoning:
+This is my explanation:
 
 The Tanzania incident illustrates the highest-severity risk: a bad deployment took down USSD for 3 hours with no rollback path. For a mobile money platform, every minute of USSD downtime is a measurable financial and reputational loss — and USSD serves users without smartphones, often the most financially vulnerable.
 
