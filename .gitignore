@@ -1,0 +1,17 @@
+# Secrets — never commit these
+.env
+*.pem
+*.key
+*.tfvars
+terraform.tfstate
+terraform.tfstate.backup
+.terraform/
+.terraform.lock.hcl
+
+# Build artifacts
+afripay-api
+app/afripay-api
+
+# OS
+.DS_Store
+Thumbs.db

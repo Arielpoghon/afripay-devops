@@ -1,0 +1,296 @@
+# ─────────────────────────────────────────────────────────────────
+# AfriPay CI/CD Pipeline — GitHub Actions
+#
+# Stages:
+#   1. lint-and-test   — runs on every pull request
+#   2. build-and-push  — builds Docker image, tags with commit SHA,
+#                        pushes to Amazon ECR
+#   3. deploy-staging  — deploys to staging automatically after push
+#   4. deploy-prod     — requires manual approval before running
+#   5. rollback        — manually triggered; redeploys the previous tag
+#
+# Secrets required (set in GitHub → Settings → Secrets):
+#   AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION
+#   ECR_REGISTRY  (e.g. 123456789.dkr.ecr.af-south-1.amazonaws.com)
+#   ECR_REPOSITORY (e.g. afripay/api)
+#   ECS_CLUSTER_STAGING, ECS_SERVICE_STAGING
+#   ECS_CLUSTER_PROD,    ECS_SERVICE_PROD
+# ─────────────────────────────────────────────────────────────────
+
+name: AfriPay CI/CD
+
+on:
+  pull_request:
+    branches: [main, develop]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      rollback_tag:
+        description: "Image tag to roll back to (e.g. sha-abc1234)"
+        required: false
+
+env:
+  GO_VERSION: "1.22"
+  IMAGE_NAME: ${{ secrets.ECR_REGISTRY }}/${{ secrets.ECR_REPOSITORY }}
+
+# ─────────────────────────────────────────────────────────────────
+# STAGE 1: Lint and Test
+# Runs on every pull request to catch issues before merge.
+# Fast feedback for developers — should complete in < 2 minutes.
+# ─────────────────────────────────────────────────────────────────
+jobs:
+  lint-and-test:
+    name: Lint & Test
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true  # caches Go modules between runs
+
+      - name: Install staticcheck (linter)
+        run: go install honnef.co/go/tools/cmd/staticcheck@latest
+
+      - name: Run go vet
+        working-directory: ./app
+        run: go vet ./...
+        # go vet catches common mistakes: incorrect format strings,
+        # unreachable code, suspicious composite literals
+
+      - name: Run staticcheck
+        working-directory: ./app
+        run: staticcheck ./...
+        # staticcheck is a stricter linter that catches bugs
+        # go vet misses (e.g. incorrect mutex usage, deprecated APIs)
+
+      - name: Run unit tests
+        working-directory: ./app
+        run: go test -v -race -coverprofile=coverage.out ./...
+        # -race enables the data race detector
+        # -coverprofile generates coverage report
+
+      - name: Check test coverage threshold
+        working-directory: ./app
+        run: |
+          COVERAGE=$(go tool cover -func=coverage.out | grep total | awk '{print $3}' | tr -d '%')
+          echo "Coverage: $COVERAGE%"
+          # Fail if coverage drops below 60%
+          if (( $(echo "$COVERAGE < 60" | bc -l) )); then
+            echo "Coverage $COVERAGE% is below the 60% threshold"
+            exit 1
+          fi
+
+  # ─────────────────────────────────────────────────────────────────
+  # STAGE 2: Build Docker Image and Push to ECR
+  # Runs only when code is merged to main.
+  # Tags the image with the short commit SHA for full traceability —
+  # we can always trace any deployed image back to an exact commit.
+  # ─────────────────────────────────────────────────────────────────
+  build-and-push:
+    name: Build & Push Image
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    outputs:
+      image_tag: ${{ steps.meta.outputs.tag }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+        # Authenticates Docker with ECR so we can push images
+
+      - name: Generate image tag from commit SHA
+        id: meta
+        run: |
+          SHORT_SHA=$(echo ${{ github.sha }} | cut -c1-7)
+          echo "tag=sha-${SHORT_SHA}" >> $GITHUB_OUTPUT
+          echo "Image will be tagged: sha-${SHORT_SHA}"
+        # Using commit SHA means every image is traceable to source code.
+        # We also tag 'latest' for convenience but deploy by SHA in prod.
+
+      - name: Build Docker image
+        run: |
+          docker build \
+            --build-arg APP_VERSION=${{ steps.meta.outputs.tag }} \
+            -t ${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.tag }} \
+            -t ${{ env.IMAGE_NAME }}:latest \
+            ./app
+
+      - name: Run Trivy vulnerability scan
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: ${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.tag }}
+          format: table
+          exit-code: "1"          # fail the build if HIGH/CRITICAL CVEs found
+          severity: HIGH,CRITICAL
+        # Security scan before pushing — we don't want to ship vulnerable images.
+        # Especially important for a fintech platform.
+
+      - name: Push image to ECR
+        run: |
+          docker push ${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.tag }}
+          docker push ${{ env.IMAGE_NAME }}:latest
+
+  # ─────────────────────────────────────────────────────────────────
+  # STAGE 3: Deploy to Staging
+  # Automatic after a successful build. Staging mirrors production
+  # so we can catch environment-specific issues before they hit prod.
+  # ─────────────────────────────────────────────────────────────────
+  deploy-staging:
+    name: Deploy to Staging
+    runs-on: ubuntu-latest
+    needs: build-and-push
+    environment: staging
+
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Update ECS service (staging)
+        run: |
+          aws ecs update-service \
+            --cluster ${{ secrets.ECS_CLUSTER_STAGING }} \
+            --service ${{ secrets.ECS_SERVICE_STAGING }} \
+            --force-new-deployment
+        # ECS pulls the new :latest image and does a rolling deployment,
+        # keeping old tasks alive until new ones pass health checks.
+
+      - name: Wait for staging deployment to stabilize
+        run: |
+          aws ecs wait services-stable \
+            --cluster ${{ secrets.ECS_CLUSTER_STAGING }} \
+            --services ${{ secrets.ECS_SERVICE_STAGING }}
+        # Block until ECS confirms all tasks are healthy.
+        # If this times out, the job fails and we don't proceed to prod.
+
+  # ─────────────────────────────────────────────────────────────────
+  # STAGE 4: Deploy to Production (Manual Approval Gate)
+  # Requires a human to approve in the GitHub UI before running.
+  # This is non-negotiable for a financial platform — no code
+  # reaches production without a deliberate human sign-off.
+  # ─────────────────────────────────────────────────────────────────
+  deploy-prod:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    needs: deploy-staging
+    environment:
+      name: production
+      # GitHub will pause here and send a notification to approvers.
+      # The deployment is blocked until someone clicks "Approve" in the UI.
+      url: https://api.afripay.internal
+
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Deploy specific SHA to production
+        run: |
+          IMAGE_TAG=${{ needs.build-and-push.outputs.image_tag }}
+          echo "Deploying image tag: $IMAGE_TAG to production"
+
+          # Register a new task definition revision with the specific SHA tag.
+          # We never deploy :latest to production — always a pinned SHA.
+          TASK_DEF=$(aws ecs describe-task-definition \
+            --task-definition afripay-api-prod \
+            --query 'taskDefinition' \
+            --output json)
+
+          NEW_TASK_DEF=$(echo $TASK_DEF | jq \
+            --arg IMAGE "${{ env.IMAGE_NAME }}:${IMAGE_TAG}" \
+            '.containerDefinitions[0].image = $IMAGE | del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)')
+
+          NEW_REVISION=$(aws ecs register-task-definition \
+            --cli-input-json "$NEW_TASK_DEF" \
+            --query 'taskDefinition.taskDefinitionArn' \
+            --output text)
+
+          aws ecs update-service \
+            --cluster ${{ secrets.ECS_CLUSTER_PROD }} \
+            --service ${{ secrets.ECS_SERVICE_PROD }} \
+            --task-definition $NEW_REVISION
+
+      - name: Wait for production deployment to stabilize
+        run: |
+          aws ecs wait services-stable \
+            --cluster ${{ secrets.ECS_CLUSTER_PROD }} \
+            --services ${{ secrets.ECS_SERVICE_PROD }}
+
+  # ─────────────────────────────────────────────────────────────────
+  # STAGE 5: Rollback (Manually Triggered)
+  # Triggered via workflow_dispatch with a rollback_tag input.
+  # Example: rollback_tag = sha-abc1234
+  #
+  # This is the escape hatch. If a bad deployment reaches prod,
+  # any engineer can trigger this within minutes — no SSH required,
+  # no scrambling, no manual server access.
+  # Target: < 5 minutes from trigger to healthy service.
+  # ─────────────────────────────────────────────────────────────────
+  rollback:
+    name: Rollback Production
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.rollback_tag != ''
+    environment: production  # still requires approval to prevent accidental rollbacks
+
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Roll back to previous image tag
+        run: |
+          ROLLBACK_TAG=${{ github.event.inputs.rollback_tag }}
+          echo "Rolling back production to image: ${{ env.IMAGE_NAME }}:${ROLLBACK_TAG}"
+
+          TASK_DEF=$(aws ecs describe-task-definition \
+            --task-definition afripay-api-prod \
+            --query 'taskDefinition' \
+            --output json)
+
+          ROLLBACK_TASK_DEF=$(echo $TASK_DEF | jq \
+            --arg IMAGE "${{ env.IMAGE_NAME }}:${ROLLBACK_TAG}" \
+            '.containerDefinitions[0].image = $IMAGE | del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)')
+
+          ROLLBACK_REVISION=$(aws ecs register-task-definition \
+            --cli-input-json "$ROLLBACK_TASK_DEF" \
+            --query 'taskDefinition.taskDefinitionArn' \
+            --output text)
+
+          aws ecs update-service \
+            --cluster ${{ secrets.ECS_CLUSTER_PROD }} \
+            --service ${{ secrets.ECS_SERVICE_PROD }} \
+            --task-definition $ROLLBACK_REVISION
+
+      - name: Wait for rollback to stabilize
+        run: |
+          aws ecs wait services-stable \
+            --cluster ${{ secrets.ECS_CLUSTER_PROD }} \
+            --services ${{ secrets.ECS_SERVICE_PROD }}
+          echo "Rollback to ${{ github.event.inputs.rollback_tag }} complete."
